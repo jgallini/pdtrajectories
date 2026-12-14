@@ -6,7 +6,7 @@
 #split variable (only designed for split variable to be binary 0/1)
 
 
-traj_graph <- function (dat, baseline_dat, split,
+traj_graph_nacc <- function (dat, baseline_dat, split,
                         title="Insert figure title",outcome,
                         seed=1046898,graph_groups=2) {
   
@@ -28,7 +28,7 @@ traj_graph <- function (dat, baseline_dat, split,
                               ifelse(outcome=="PHC_LAN","Language","Unknown Outcome")))
   
   
-  #main lm model using real data
+  #main lmer model using real data
   #this model uses continuous versions of binary variables so that we can 
   #fit the model using just proportions in the future when we're estimating
   #average model trajectory (because R can't do math with factors)
@@ -39,28 +39,28 @@ SMOKYRS + BMI_bin + PDb4CI + NACCNE4s_cont +
 SEX_cont*time_fmbsl + NACCNE4s_cont*time_fmbsl + PDb4CI*time_fmbsl +
 time_fmbsl*Post_MCI + SEX_cont*Post_MCI + NACCNE4s_cont*Post_MCI+ PDb4CI*Post_MCI +
 SEX_cont*time_fmbsl*Post_MCI + NACCNE4s_cont*time_fmbsl*Post_MCI+
-PDb4CI*time_fmbsl*Post_MCI")
+PDb4CI*time_fmbsl*Post_MCI + (time_fmbsl|NACCID)")
   
-  lm_model <- lm(as.formula(formula_str), data = dat)
+  lmer_model <- lmer(as.formula(formula_str), data = dat)
   
   #creating medians and proportions of variables to use in average model fit
   #trajectory graphs
-  time_points<-6
+  time_points<-median(table(dat$NACCID))
   
   #variables that we're adjusting for- checking to see if graph split by
   #the variable first, if yes using all levels for that variable, if not
   #using mean/median
   #split option only for binary variables right now
   NACCAGEB<-rep(median(baseline_dat$NACCAGEB),time_points*graph_groups)
-  time_fmbsl<-rep(seq(1:median(table(dat$NACCID))),graph_groups)
+  time_fmbsl<-rep(seq(1:time_points),graph_groups)
   time_fmbsl<-time_fmbsl-1
   RACE_cont<-rep(sum(baseline_dat$RACE_bin=="Non-White",na.rm=TRUE)/nrow(baseline_dat),
                  time_points*graph_groups)
-  EDUC<-rep(median(baseline_dat$EDUC,na.rm=TRUE),12)
+  EDUC<-rep(median(baseline_dat$EDUC,na.rm=TRUE),time_points*graph_groups)
   SMOKYRS<-rep(median(baseline_dat$SMOKYRS,na.rm = TRUE),time_points*graph_groups)
   
   if (split == "SEX_cont") {
-    SEX_cont <- c(rep(0, 6), rep(1, 6))
+    SEX_cont <- c(rep(0, time_points), rep(1, time_points))
   } else {
     SEX_cont <- rep(
       sum(baseline_dat$SEX == "Female", na.rm = TRUE) / nrow(baseline_dat),
@@ -77,7 +77,7 @@ PDb4CI*time_fmbsl*Post_MCI")
   BMI_bin<-rep(sum(baseline_dat$BMI_bin=="Obese",na.rm=TRUE)/nrow(baseline_dat),
                time_points*graph_groups)
   if (split == "PDb4CI") {
-    PDb4CI <- c(rep(0, 6), rep(1, 6))
+    PDb4CI <- c(rep(0, time_points), rep(1, time_points))
   } else {
     PDb4CI <- rep(
       sum(baseline_dat$PDb4CI == "Yes", na.rm = TRUE) / nrow(baseline_dat),
@@ -85,7 +85,7 @@ PDb4CI*time_fmbsl*Post_MCI")
     )
   }
   if (split == "NACCNE4s_cont") {
-    NACCNE4s_cont <- c(rep(0, 6), rep(1, 6))
+    NACCNE4s_cont <- c(rep(0, time_points), rep(1, time_points))
   } else {
     NACCNE4s_cont <- rep(
       sum(baseline_dat$NACCNE4S_bin == "1 or 2 alleles", na.rm = TRUE) / nrow(baseline_dat),
@@ -120,28 +120,53 @@ PDb4CI*time_fmbsl*Post_MCI")
                                SEX_cont_time_fmbsl_Post_MCI,NACCNE4s_cont_time_fmbsl_Post_MCI,
                                PDb4CI_time_fmbsl_Post_MCI))
   
+  #calculating predicted point estimates
+  pred_est <- as.matrix(preddat) %*% as.numeric(fixef(lmer_model)[-1]) + fixef(lmer_model)[1]
   
-  pred<-predict(lm_model,preddat,se=T)
+  #calculating variance for each time point
+  Z <- matrix(c(rep(1,time_points),preddat$fu_time.x[1:time_points]),nrow=time_points,ncol=2)
+  G <- as.matrix(VarCorr(lmer_model)$NACCID)
+  R <- diag(sigma(lmer_model)^2,nrow=time_points)
+  vcovmod<-(Z %*% G %*% t(Z)) + R
+  varsmod<-diag(vcovmod)
   
-  tval<-qt(0.975,df=pred$df)
+  #calculating sample sizes at each time point for each group
+  sample_sizes<-model.frame(lmer_model) %>% group_by(time_fmbsl,!!split_var) %>% 
+    summarise(n=n(),.groups="drop")
+  sample_sizes$time_disc<-cut(sample_sizes$time_fmbsl,breaks=c(0,seq(1.5,time_points+0.5)))
+  sample_sizes<-sample_sizes %>% group_by(time_disc,!!split_var) %>% 
+    summarise(n_disc=n(),.groups="drop")
+  sample_sizes <- sample_sizes[!is.na(sample_sizes$time_disc),] %>% 
+    arrange(!!split_var)
   
-  cl_length<-pred$se.fit*tval
+  #calculating upper and lower confidence bounds for each time point
+  gdat<-as.data.frame(cbind(pred_est,preddat$time_fmbsl,
+                            preddat[[split_var]],c(varsmod,varsmod),sample_sizes$n_disc))
+  colnames(gdat)<-c("pred_est","time","group","var","n_disc")
+  gdat$lcl<-gdat$pred_est-(1.96*(sqrt(gdat$var)/sqrt(gdat$n_disc)))
+  gdat$ucl<-gdat$pred_est+(1.96*(sqrt(gdat$var)/sqrt(gdat$n_disc))) 
   
-  #creating graphing data
-  cl_l<-pred$fit-(0.5*cl_length)
-  cl_u<-pred$fit+(0.5*cl_length)
-  
-  graph_dat <- data.frame(V1 = pred$fit,
-    cl_l = cl_l,cl_u = cl_u,
-    group = preddat[[split_var]],
-    time_fmbsl = time_fmbsl)
+  # pred<-predict(lmer_model,preddat,se=T)
+  # 
+  # tval<-qt(0.975,df=pred$df)
+  # 
+  # cl_length<-pred$se.fit*tval
+  # 
+  # #creating graphing data
+  # cl_l<-pred$fit-(0.5*cl_length)
+  # cl_u<-pred$fit+(0.5*cl_length)
+  # 
+  # graph_dat <- data.frame(V1 = pred$fit,
+  #   cl_l = cl_l,cl_u = cl_u,
+  #   group = preddat[[split_var]],
+  #   time_fmbsl = time_fmbsl)
   
   
   #creating custom legend labels for each split by variable
   legend_labs<-vector()
   if (split == "PDb4CI") {
-    legend_labs <- c("MCI before PD diagnosis",
-                     "PD diagnosis before MCI")
+    legend_labs <- c("MCI before Parkinsonism",
+                     "Parkinsonism before MCI")
   } else if (split == "SEX_cont") {
     legend_labs <- c("Male", "Female")
   } else {
@@ -151,25 +176,25 @@ PDb4CI*time_fmbsl*Post_MCI")
   
   #creating plot
   
-  plot<-ggplot(graph_dat[graph_dat$time_fmbsl %in% c(0,2,5),], aes(x = time_fmbsl, y = V1,
+  plot<-ggplot(gdat[gdat$time %in% c(0,2,4),], aes(x = time, y = pred_est,
                          color = as.factor(group),
                         group = as.factor(group))) +
-         geom_ribbon(aes(ymin = cl_l, ymax = cl_u,
+         geom_ribbon(aes(ymin = lcl, ymax = ucl,
                                 fill = as.factor(group)),
               alpha = 0.2, color = NA ) +
          geom_line(size = 1) +
        geom_point(size = 2) +
-         scale_x_continuous(breaks = 0:5) +
+         scale_x_continuous(breaks = 0:4) +
          theme_minimal() +
          annotate("segment", x = 2, xend = 2,
-                                 y = quantile(graph_dat$V1[graph_dat$time_fmbsl==2], 0.01, na.rm=TRUE) - 0.25,
-                                 yend = quantile(graph_dat$V1[graph_dat$time_fmbsl==2], 0.01, na.rm=TRUE) - 0.1,
+                                 y = quantile(gdat$pred_est[gdat$time==2], 0.01, na.rm=TRUE) - 0.25,
+                                 yend = quantile(gdat$pred_est[gdat$time==2], 0.01, na.rm=TRUE) - 0.1,
                                  arrow = arrow(type = "open", length = unit(0.2, "inches")),
                                  color = "black", linewidth = 1) +
-         annotate("text", x = 2, y = quantile(graph_dat$V1[graph_dat$time_fmbsl==2], 0.01, na.rm=TRUE) - 0.28,
+         annotate("text", x = 2, y = quantile(gdat$pred_est[gdat$time==2], 0.01, na.rm=TRUE) - 0.28,
                                  label = "MCI", color = "black", size = 5, hjust = 0.5) +
          ylab(paste0("Standardized ", outcome_name, " Factor Score")) +
-         xlab("Time (years)") + ggtitle(title) + theme(legend.position = c(0.2, 0.3)) +
+         xlab("Time (years)") + ggtitle(title) + theme(legend.position = c(0.35, 0.05)) +
         labs(color = NULL, fill = NULL) +
          scale_color_manual(values = c("cornflowerblue", "salmon"),labels = legend_labs) +
          scale_fill_manual(values = c("cornflowerblue", "salmon"),labels = legend_labs)
